@@ -2,6 +2,8 @@
 
 用 FastAPI 实现的逐步引路服务：提交无障碍通道图、起点、出口接驳点和剩余分钟数后，服务会寻找一条**在至多一台电梯停运时仍保证准时到达**的路线；在所有满足保证的路线中，无停运时的用时最短。
 
+并提供**电梯检修复运签认**流程：值班员在 `/docs` 按馆号和梯号开试乘单，凭引路会话号和历史记录编号补录试乘，测齐必测组合后才能签认；引路中成功报停会立即作废相关试乘并撤回复运状态。
+
 ## 启动
 
 ### Docker Compose
@@ -33,6 +35,11 @@ pytest -q
 
 # 打印“最快路线来不及绕行”和“同梯分段搭乘”两个场景
 python scripts/demo_scenarios.py
+
+# 检修试乘端到端核对（报停后补录旧试乘、签认与报停并发）
+python scripts/verify_maintenance.py
+# 也可针对 Compose 启动的真实服务：
+python scripts/verify_maintenance.py --base-url http://localhost:8000
 ```
 
 ## 在 `/docs` 中提交图
@@ -91,6 +98,70 @@ curl -sS http://localhost:8000/api/guidance/plan \
   --data @examples/03-same-elevator-segmented.json
 ```
 
+引路请求可填可选字段 `building_id`（馆号，兼容 `building`、`hall_id` 等别名）。只有填写馆号的会话，其乘梯确认才能用于该馆同梯的试乘补录；会话中的报停也只联动同馆同梯的试乘单。
+
+## 检修试乘与复运签认
+
+电梯检修后，值班员按馆号、梯号开单并核对各段试乘，测齐才能签认复运。所有接口都在 Swagger（`/docs`）的 `maintenance` 分组下。
+
+### 开单（每馆每梯一张）
+
+`POST /api/maintenance/tickets`，请求体给出馆号、梯号和必测的上梯点/下梯点/方向组合：
+
+```json
+{
+  "building_id": "A",
+  "elevator_id": "1",
+  "required_rides": [
+    {"from": "l1-lobby", "to": "l2-hall", "direction": "up"},
+    {"from": "l2-hall", "to": "l3-hall", "direction": "up"},
+    {"from": "l3-hall", "to": "l2-hall", "direction": "down"}
+  ]
+}
+```
+
+方向接受 `up`/`down` 及中文 `上行`/`下行`；同馆同梯重复开单返回 `409 TICKET_ALREADY_EXISTS`。响应包含每个必测组合的覆盖情况和 `missing_rides` 缺测列表。
+
+### 补录试乘
+
+试乘人在引路中照常 `confirm` 走完乘梯段。每条历史记录都有稳定的 `number`（历史记录编号）和全局 `sequence`。值班员凭**会话号 + 历史记录编号**补录：
+
+`POST /api/maintenance/tickets/{ticket_id}/backfill`
+
+```json
+{"session_id": "…", "history_number": 2}
+```
+
+只在以下条件全部满足时才登记为有效试乘，否则返回 409/404 并带中文错误码：
+
+| 条件 | 不满足时的错误码 |
+| --- | --- |
+| 会话与历史记录存在 | `SESSION_NOT_FOUND` / `HISTORY_RECORD_NOT_FOUND` |
+| 该历史记录是乘梯路段确认（非步行、非规划事件） | `HISTORY_RECORD_NOT_ELEVATOR_RIDE` |
+| 同馆（会话 `building_id` 与试乘单一致） | `BUILDING_MISMATCH` |
+| 同梯（记录的 `elevator_id` 与试乘单一致） | `ELEVATOR_MISMATCH` |
+| 方向相符，且上/下梯点属于必测组合 | `RIDE_DIRECTION_MISMATCH` / `RIDE_NOT_REQUIRED` |
+| 在开单之后确认 | `RIDE_BEFORE_TICKET` |
+| 确认之后该梯没有被成功上报停运 | `RIDE_INVALIDATED_BY_OUTAGE`（事后补录同样无效） |
+| 同一条历史记录未重复补录 | `RECORD_ALREADY_BACKFILLED` |
+
+乘梯方向由点位 ID 中的楼层标记推断（如 `l1-lobby → l2-hall` 为 `up`，反向为 `down`）。
+
+### 查缺测、签认、报停撤回
+
+- `GET /api/maintenance/tickets`：全部试乘单摘要；`GET /api/maintenance/tickets/{id}`：明细（每条试乘的 `valid` 与 `invalid_reason`）。
+- `GET /api/maintenance/tickets/{id}/missing`：缺测项，即 `missing_rides`。
+- `POST /api/maintenance/tickets/{id}/sign-off`：提交签认。服务按**当时的有效试乘**判断，任一必测组合缺少有效试乘即返回 `409 MISSING_REQUIRED_RIDES`（响应中附缺测组合）；测齐则签认，状态变为 `signed_off`，并快照本次所用试乘编号和会话号。
+- 引路中对同馆同梯**成功上报停运**后（`POST /api/sessions/{session_id}/outage`，且会话带对应馆号）：
+  - 报停前确认的试乘**全部失效**，后来补录也返回 `RIDE_INVALIDATED_BY_OUTAGE`；
+  - 复运状态立即撤回，试乘单变为 `withdrawn`，不能再补录或签认（需重新开单、重新试乘）；
+  - 当次签认的快照（`sign_off` 字段，含所用试乘）仍可查询。
+- 会话未填馆号时，报停只影响引路本身，不联动任何试乘单。
+
+### 并发与一致性
+
+补录、签认、报停与引路状态变更共用同一把进程内锁（可重入），全程串行化。因此“签认”和“报停”并发时只可能出现两种一致结果：签认先落库则随后被报停撤回（快照保留）；报停先落库则签认被拒。不存在“已报停却仍处于复运签认状态”的中间态。
+
 ## 停运规则如何落地
 
 - 规划状态为 `(当前点位, 已成功乘坐电梯集合)`。
@@ -119,5 +190,6 @@ curl -sS http://localhost:8000/api/guidance/plan \
 2. **同梯分段搭乘**：1 号梯连续两个乘梯分段。第一次乘坐后，第二步的 `can_report_outage=false`；强行调用 outage 返回 `409 ELEVATOR_ALREADY_USED`，位置和剩余分钟不变；随后可继续第二个分段并到达。
 3. **首次搭乘前停运**：报告后位置不变、乘梯分钟不扣，剩余 8 分钟全部用于 8 分钟绕行，最终准时到达。
 4. 40 点位/8 电梯上限校验、未知会话 404、`/docs` 和 `/health` 可访问。
+5. **检修试乘签认**（`tests/test_maintenance.py`）：开单与重复开单、必测组合校验、开单前试乘拒收、异馆/异梯/非乘梯记录拒收、方向不符与非必测组合拒收、重复补录拒收、缺测时签认被拒、测齐后签认并快照所用试乘、报停后旧试乘全部失效且事后补录无效、签认后报停立即撤回但快照可查、无馆号会话不联动试乘单，以及 50 轮签认/报停并发只产生一致终态。
 
-> 说明：会话保存在单进程内存中，Compose 默认只启动一个 Uvicorn 进程；服务重启后会话需要重新规划。
+> 说明：会话与试乘单保存在单进程内存中，Compose 默认只启动一个 Uvicorn 进程；服务重启后会话和试乘单需要重新建立。所有状态变更共享进程内全局序号（`app/state.py`）与同一把锁，用于判定开单/确认/报停的先后顺序。

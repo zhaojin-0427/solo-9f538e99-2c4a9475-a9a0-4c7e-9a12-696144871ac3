@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from .planner import (
     plan_guaranteed_route,
     shortest_path,
 )
+from .state import next_sequence
 
 
 class SessionError(Exception):
@@ -62,11 +64,22 @@ class GuidanceSession:
     ridden_elevators: set[str] = field(default_factory=set)
     reported_outage_elevator_id: str | None = None
     status: str = "in_progress"
+    building_id: str | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
 
 
 SESSIONS: dict[str, GuidanceSession] = {}
 STORE_LOCK = threading.RLock()
+
+
+def append_history(session: GuidanceSession, event: dict[str, Any]) -> dict[str, Any]:
+    """Append a history entry with a stable 1-based number and global sequence."""
+
+    event = dict(event)
+    event["number"] = len(session.history) + 1
+    event["sequence"] = next_sequence()
+    session.history.append(event)
+    return event
 
 
 def edge_to_output(edge: Edge) -> SegmentOut:
@@ -130,6 +143,29 @@ def can_report_outage(session: GuidanceSession, edge: Edge | None) -> bool:
         and session.reported_outage_elevator_id is None
         and edge.elevator_id not in session.ridden_elevators
     )
+
+
+def ride_direction(edge: Edge) -> str:
+    """Infer up/down for a confirmed ride from its point IDs.
+
+    Point IDs commonly encode the floor (``l1-...`` / ``l2-...``).  Numeric
+    suffixes after a leading ``l``/``f``/floor marker are compared; anything
+    that cannot be classified defaults to ``up`` so a ticket requiring
+    ``down`` simply never matches an unclassifiable ride.
+    """
+
+    def floor_of(point: str) -> int | None:
+        match = re.search(r"(?:^|[^a-z0-9])(?:l|f|floor|level)[-_]?(\d+)", point.lower())
+        if match:
+            return int(match.group(1))
+        digits = re.findall(r"\d+", point)
+        return int(digits[0]) if digits else None
+
+    source_floor = floor_of(edge.source)
+    target_floor = floor_of(edge.target)
+    if source_floor is not None and target_floor is not None:
+        return "down" if target_floor < source_floor else "up"
+    return "up"
 
 
 def build_step(session: GuidanceSession) -> StepOut:
@@ -210,6 +246,7 @@ def guidance_response(
         current_point=session.current_point,
         remaining_minutes=session.budget_minutes - session.elapsed_minutes,
         elapsed_minutes=session.elapsed_minutes,
+        building_id=session.building_id,
         reported_outage_elevator_id=session.reported_outage_elevator_id,
         active_route_kind=session.route_kind,
         route_points=points_for_edges(session.current_point, edges),
@@ -263,6 +300,7 @@ def create_guidance(request: GuidanceRequest) -> PlanResponse:
             start_point=request.start_point,
             destination_point=request.destination_point,
             available_minutes=request.available_minutes,
+            building_id=request.building_id,
             fastest_minutes=error.fastest_minutes,
             fastest_path_points=fastest_points,
             reason_code=error.reason_code,
@@ -279,19 +317,25 @@ def create_guidance(request: GuidanceRequest) -> PlanResponse:
         edge_uids=[edge.uid for edge in planned.edges],
         plan=planned,
         status="arrived" if request.start_point == request.destination_point else "in_progress",
-        history=[
-            {
-                "type": "plan_created",
-                "nominal_minutes": planned.total_minutes,
-                "available_minutes": request.available_minutes,
-                "contingency_elevators": [
-                    item.elevator_id for item in planned.contingencies
-                ],
-            }
-        ],
+        building_id=request.building_id,
+        history=[],
+    )
+    append_history(
+        session,
+        {
+            "type": "plan_created",
+            "nominal_minutes": planned.total_minutes,
+            "available_minutes": request.available_minutes,
+            "building_id": request.building_id,
+            "contingency_elevators": [
+                item.elevator_id for item in planned.contingencies
+            ],
+        },
     )
     if session.status == "arrived":
-        session.history.append({"type": "arrived", "at_point": session.current_point})
+        append_history(
+            session, {"type": "arrived", "at_point": session.current_point}
+        )
 
     with STORE_LOCK:
         SESSIONS[session_id] = session
@@ -319,6 +363,7 @@ def create_guidance(request: GuidanceRequest) -> PlanResponse:
         start_point=request.start_point,
         destination_point=request.destination_point,
         available_minutes=request.available_minutes,
+        building_id=request.building_id,
         nominal_minutes=planned.total_minutes,
         nominal_slack_minutes=request.available_minutes - planned.total_minutes,
         path_points=points_for_edges(request.start_point, planned.edges),
@@ -402,20 +447,23 @@ def confirm_completion(
         }
         if edge.elevator_id is not None:
             event["elevator_id"] = edge.elevator_id
+            event["building_id"] = session.building_id
+            event["direction"] = ride_direction(edge)
             event["elevator_now_known_working"] = True
-        session.history.append(event)
+        append_history(session, event)
 
         if not session.edge_uids:
             if session.current_point == session.destination:
                 session.status = "arrived"
-                session.history.append(
+                append_history(
+                    session,
                     {
                         "type": "arrived",
                         "at_point": session.current_point,
                         "elapsed_minutes": session.elapsed_minutes,
                         "remaining_minutes": session.budget_minutes
                         - session.elapsed_minutes,
-                    }
+                    },
                 )
                 message = "已确认最后一段完成，到达出口接驳点。"
             else:
@@ -514,14 +562,16 @@ def report_outage(
         if fallback_minutes is None or fallback_minutes > remaining:
             # This should be unreachable for a session created by the guaranteed planner.
             session.status = "failed"
-            session.history.append(
+            append_history(
+                session,
                 {
                     "type": "outage_without_guaranteed_fallback",
                     "elevator_id": elevator_id,
+                    "building_id": session.building_id,
                     "at_point": session.current_point,
                     "remaining_minutes": remaining,
                     "fallback_minutes": fallback_minutes,
-                }
+                },
             )
             raise SessionError(
                 409,
@@ -541,10 +591,12 @@ def report_outage(
         session.reported_outage_elevator_id = elevator_id
         session.route_kind = f"fallback_without_elevator_{elevator_id}"
         session.edge_uids = [item.uid for item in fallback_edges]
-        session.history.append(
+        outage_event = append_history(
+            session,
             {
                 "type": "elevator_outage_reported",
                 "elevator_id": elevator_id,
+                "building_id": session.building_id,
                 "at_point": session.current_point,
                 "edge_uid": edge.uid,
                 "elevator_minutes_not_deducted": edge.minutes,
@@ -552,8 +604,21 @@ def report_outage(
                 "remaining_minutes": remaining,
                 "fallback_minutes": fallback_minutes,
                 "fallback_edge_uids": [item.uid for item in fallback_edges],
-            }
+            },
         )
+
+        # Maintenance linkage: a successfully reported outage invalidates all
+        # previously confirmed test rides of the same hall/elevator and
+        # withdraws any active sign-off. Imported lazily to avoid an import
+        # cycle (maintenance imports the session store from this module).
+        if session.building_id is not None:
+            from .maintenance import handle_outage_reported
+
+            handle_outage_reported(
+                building_id=session.building_id,
+                elevator_id=elevator_id,
+                outage_sequence=outage_event["sequence"],
+            )
 
         return guidance_response(
             session,

@@ -22,6 +22,8 @@ DirectionLiteral = Literal["one_way", "two_way"]
 TraversalLiteral = Literal["forward", "reverse"]
 SegmentKind = Literal["walking", "elevator"]
 SessionStatus = Literal["in_progress", "arrived", "failed"]
+RideDirection = Literal["up", "down"]
+TicketStatus = Literal["open", "signed_off", "withdrawn"]
 
 
 _DIRECTION_ALIASES = {
@@ -237,6 +239,14 @@ class GuidanceRequest(BaseModel):
         description="距离接驳车发车还剩多少可用分钟。",
         examples=[12],
     )
+    building_id: str | None = Field(
+        default=None,
+        description=(
+            "可选馆号。填写后，本会话中确认的乘梯段才能用于该馆同梯检修试乘补录；"
+            "会话中成功上报的停运也只作废同馆同梯的试乘。"
+        ),
+        examples=["A"],
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -289,11 +299,19 @@ class GuidanceRequest(BaseModel):
             )
             if value is not None:
                 item["available_minutes"] = value
+        if item.get("building_id") is None:
+            value = _first_key(
+                item,
+                ("building", "building_no", "hall_id", "hall", "venue_id", "馆号"),
+            )
+            if value is not None:
+                item["building_id"] = value
 
         if isinstance(item.get("points"), list):
             item["points"] = [_clean_id(point) for point in item["points"]]
         item["start_point"] = _clean_id(item.get("start_point"))
         item["destination_point"] = _clean_id(item.get("destination_point"))
+        item["building_id"] = _clean_id(item.get("building_id"))
         return item
 
     @model_validator(mode="after")
@@ -438,6 +456,7 @@ class PlanResponse(BaseModel):
     start_point: str
     destination_point: str
     available_minutes: int
+    building_id: str | None = None
     nominal_minutes: int | None = None
     nominal_slack_minutes: int | None = None
     path_points: list[str] = Field(default_factory=list)
@@ -462,9 +481,276 @@ class GuidanceResponse(BaseModel):
     current_point: str
     remaining_minutes: int
     elapsed_minutes: int
+    building_id: str | None = None
     reported_outage_elevator_id: str | None = None
     active_route_kind: str
     route_points: list[str]
     route_segments: list[SegmentOut]
     step: StepOut
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Maintenance sign-off (检修试乘 / 复运签认)
+# ---------------------------------------------------------------------------
+
+
+class RequiredRideIn(BaseModel):
+    """One mandatory boarding→alighting test-ride combination on a ticket."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    board_point: str = Field(
+        ...,
+        description="必测上梯点。兼容别名 from/from_point/boarding_point。",
+        examples=["l1-lobby"],
+    )
+    alight_point: str = Field(
+        ...,
+        description="必测下梯点。兼容别名 to/to_point/alighting_point。",
+        examples=["l2-hall"],
+    )
+    direction: RideDirection = Field(
+        ...,
+        description="乘梯方向：up 上行 / down 下行。",
+        examples=["up"],
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        item = dict(data)
+        if item.get("board_point") is None:
+            value = _first_key(
+                item,
+                ("board", "from", "from_point", "boarding_point", "start_point", "on_point"),
+            )
+            if value is not None:
+                item["board_point"] = value
+        if item.get("alight_point") is None:
+            value = _first_key(
+                item,
+                (
+                    "alight",
+                    "to",
+                    "to_point",
+                    "alighting_point",
+                    "end_point",
+                    "off_point",
+                ),
+            )
+            if value is not None:
+                item["alight_point"] = value
+        if item.get("direction") is not None:
+            direction = str(item["direction"]).strip().lower()
+            aliases = {
+                "up": "up",
+                "上行": "up",
+                "上": "up",
+                "ascending": "up",
+                "u": "up",
+                "down": "down",
+                "下行": "down",
+                "下": "down",
+                "descending": "down",
+                "d": "down",
+            }
+            normalized = aliases.get(direction)
+            if normalized is not None:
+                item["direction"] = normalized
+        item["board_point"] = _clean_id(item.get("board_point"))
+        item["alight_point"] = _clean_id(item.get("alight_point"))
+        return item
+
+    @model_validator(mode="after")
+    def _validate_points(self) -> RequiredRideIn:
+        if self.board_point == self.alight_point:
+            raise ValueError("上梯点与下梯点不能相同")
+        return self
+
+
+class TicketCreateRequest(BaseModel):
+    """Open a maintenance test-ride ticket for one hall + elevator pair."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    building_id: str = Field(
+        ...,
+        description="馆号。兼容别名 building/hall_id。",
+        examples=["A"],
+    )
+    elevator_id: str = Field(
+        ...,
+        description="梯号。兼容别名 elevator/lift_id。",
+        examples=["1"],
+    )
+    required_rides: list[RequiredRideIn] = Field(
+        ...,
+        min_length=1,
+        description="必测的上梯点/下梯点/方向组合，至少一项，且不能重复。",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        item = dict(data)
+        if item.get("building_id") is None:
+            value = _first_key(
+                item, ("building", "building_no", "hall_id", "hall", "venue_id", "馆号")
+            )
+            if value is not None:
+                item["building_id"] = value
+        if item.get("elevator_id") is None:
+            value = _first_key(
+                item, ("elevator", "elevator_no", "lift_id", "梯号")
+            )
+            if value is not None:
+                item["elevator_id"] = value
+        if item.get("required_rides") is None:
+            value = _first_key(
+                item,
+                (
+                    "required",
+                    "rides",
+                    "test_rides",
+                    "mandatory_rides",
+                    "required_combinations",
+                ),
+            )
+            if value is not None:
+                item["required_rides"] = value
+        item["building_id"] = _clean_id(item.get("building_id"))
+        item["elevator_id"] = _clean_id(item.get("elevator_id"))
+        return item
+
+    @model_validator(mode="after")
+    def _validate_unique_combinations(self) -> TicketCreateRequest:
+        keys = [
+            (ride.board_point, ride.alight_point, ride.direction)
+            for ride in self.required_rides
+        ]
+        if len(keys) != len(set(keys)):
+            raise ValueError("必测组合（上梯点、下梯点、方向）不能重复")
+        return self
+
+
+class BackfillRequest(BaseModel):
+    """Attach a confirmed guidance ride to a ticket as a test-ride record."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    session_id: str = Field(..., description="试乘所用引路会话号。")
+    history_number: int = Field(
+        ...,
+        ge=1,
+        description="引路历史记录编号（会话 history 中条目的 number，须为乘梯确认记录）。",
+        examples=[2],
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        item = dict(data)
+        if item.get("history_number") is None:
+            value = _first_key(
+                item,
+                (
+                    "history_no",
+                    "history_id",
+                    "record_number",
+                    "record_no",
+                    "entry_number",
+                    "seq",
+                ),
+            )
+            if value is not None:
+                item["history_number"] = value
+        item["session_id"] = _clean_id(item.get("session_id"))
+        return item
+
+
+class RequiredRideOut(BaseModel):
+    """One mandatory combination together with its coverage state."""
+
+    combo_number: int
+    board_point: str = Field(serialization_alias="from")
+    alight_point: str = Field(serialization_alias="to")
+    direction: RideDirection
+    covered: bool
+    covered_by_ride_numbers: list[int] = Field(default_factory=list)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class RideRecordOut(BaseModel):
+    """One test-ride record attached to a maintenance ticket."""
+
+    ride_number: int
+    session_id: str
+    history_number: int
+    edge_uid: str
+    segment_id: str
+    board_point: str = Field(serialization_alias="from")
+    alight_point: str = Field(serialization_alias="to")
+    direction: RideDirection
+    minutes: int
+    confirmed_sequence: int
+    backfill_sequence: int
+    valid: bool = Field(
+        description=(
+            "是否为当前有效试乘：同馆同梯、方向相符、在开单后确认，"
+            "且确认之后该梯没有被成功上报停运。"
+        )
+    )
+    invalid_reason: str | None = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class SignOffOut(BaseModel):
+    """Snapshot of the sign-off once granted; retained even after withdrawal."""
+
+    sign_off_sequence: int
+    signed_off_at: str
+    used_ride_numbers: list[int]
+    used_session_ids: list[str]
+
+
+class TicketOut(BaseModel):
+    """Full maintenance ticket state."""
+
+    ticket_id: str
+    building_id: str
+    elevator_id: str
+    status: TicketStatus
+    created_sequence: int
+    created_at: str
+    required_rides: list[RequiredRideOut]
+    rides: list[RideRecordOut]
+    missing_rides: list[RequiredRideOut]
+    total_required: int
+    covered_required: int
+    valid_ride_count: int
+    outage_reported: bool
+    first_outage_sequence: int | None = None
+    first_outage_at: str | None = None
+    sign_off: SignOffOut | None = None
+
+
+class TicketSummaryOut(BaseModel):
+    """Ticket list entry."""
+
+    ticket_id: str
+    building_id: str
+    elevator_id: str
+    status: TicketStatus
+    total_required: int
+    covered_required: int
+    valid_ride_count: int
+    outage_reported: bool

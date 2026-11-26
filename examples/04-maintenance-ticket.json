@@ -1,0 +1,9 @@
+{
+  "building_id": "A",
+  "elevator_id": "1",
+  "required_rides": [
+    {"from": "l1-lobby", "to": "l2-hall", "direction": "up"},
+    {"from": "l2-hall", "to": "l3-hall", "direction": "up"},
+    {"from": "l3-hall", "to": "l2-hall", "direction": "down"}
+  ]
+}

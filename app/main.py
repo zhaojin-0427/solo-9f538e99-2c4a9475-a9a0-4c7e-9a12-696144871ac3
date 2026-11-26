@@ -7,11 +7,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from .models import (
+    BackfillRequest,
     ConfirmRequest,
     GuidanceRequest,
     GuidanceResponse,
     OutageRequest,
     PlanResponse,
+    TicketCreateRequest,
+    TicketOut,
+    TicketSummaryOut,
 )
 from .service import (
     SessionError,
@@ -19,6 +23,14 @@ from .service import (
     create_guidance,
     read_guidance,
     report_outage,
+)
+from .maintenance import (
+    backfill_ride,
+    create_ticket,
+    list_tickets,
+    read_missing,
+    read_ticket,
+    sign_off_ticket,
 )
 
 tags_metadata = [
@@ -29,6 +41,10 @@ tags_metadata = [
     {
         "name": "guidance",
         "description": "引路会话中的逐步确认、电梯停运报告和状态查询。",
+    },
+    {
+        "name": "maintenance",
+        "description": "检修后的试乘开单、补录、缺测查询、复运签认与报停撤回。",
     },
     {
         "name": "system",
@@ -126,3 +142,73 @@ def report_current_outage(
     payload: OutageRequest | None = Body(default=None),
 ) -> GuidanceResponse:
     return report_outage(session_id, payload)
+
+
+# ---------------------------------------------------------------------------
+# Maintenance test-ride tickets
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/maintenance/tickets",
+    response_model=TicketOut,
+    tags=["maintenance"],
+    summary="按馆号和梯号开一张检修试乘单（每馆每梯一张）",
+    status_code=201,
+)
+def open_maintenance_ticket(request: TicketCreateRequest) -> TicketOut:
+    """List the mandatory boarding/alighting/direction combinations for one elevator."""
+
+    return create_ticket(request)
+
+
+@app.get(
+    "/api/maintenance/tickets",
+    response_model=list[TicketSummaryOut],
+    tags=["maintenance"],
+    summary="查看全部试乘单摘要",
+)
+def get_maintenance_tickets() -> list[TicketSummaryOut]:
+    return list_tickets()
+
+
+@app.get(
+    "/api/maintenance/tickets/{ticket_id}",
+    response_model=TicketOut,
+    tags=["maintenance"],
+    summary="查看试乘单明细（含每条试乘是否当前有效）",
+)
+def get_maintenance_ticket(ticket_id: str) -> TicketOut:
+    return read_ticket(ticket_id)
+
+
+@app.get(
+    "/api/maintenance/tickets/{ticket_id}/missing",
+    response_model=TicketOut,
+    tags=["maintenance"],
+    summary="查询缺测项（missing_rides 即尚未被有效试乘覆盖的必测组合）",
+)
+def get_missing_rides(ticket_id: str) -> TicketOut:
+    return read_missing(ticket_id)
+
+
+@app.post(
+    "/api/maintenance/tickets/{ticket_id}/backfill",
+    response_model=TicketOut,
+    tags=["maintenance"],
+    summary="凭引路会话号和历史记录编号补录一条试乘",
+)
+def backfill_test_ride(ticket_id: str, request: BackfillRequest) -> TicketOut:
+    """Only same-hall/same-elevator, direction-matching, post-opening rides count."""
+
+    return backfill_ride(ticket_id, request)
+
+
+@app.post(
+    "/api/maintenance/tickets/{ticket_id}/sign-off",
+    response_model=TicketOut,
+    tags=["maintenance"],
+    summary="提交复运签认（按当时的有效试乘判断，测齐才能签认）",
+)
+def sign_off_maintenance_ticket(ticket_id: str) -> TicketOut:
+    return sign_off_ticket(ticket_id)
